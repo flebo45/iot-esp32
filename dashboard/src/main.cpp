@@ -12,6 +12,10 @@
 #include "measure.h"
 #include "secrets.h"
 #include "esp_check.h"
+#include "weather.h"
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <WiFiClientSecure.h>
 
 struct queue_element {
   Measure measure;
@@ -26,7 +30,12 @@ queue_element last_queue_element_received;
 unsigned long last_queue_element_received_time = 0;
 unsigned long last_display_update_time = 0;
 
-
+Weather last_weather; // last weather data fetched from OpenMeteo API
+constexpr unsigned long WEATHER_FETCH_INTERVAL_MS = 30UL * 60 * 1000; // after a successful fetch (for tests: 60UL * 1000)
+constexpr unsigned long WEATHER_RETRY_INTERVAL_MS = 60UL * 1000;      // after a failed fetch
+unsigned long last_weather_fetch_time = 0; // millis() of the last attempt, successful or not
+bool weather_fetch_attempted = false;      // false until the first attempt
+bool last_fetch_ok = false;                // outcome of the last attempt (last_weather.valid = "we have data")
 
 
 // Pin SPI (FSPI di default dello S3) e di controllo. Evitati i pin di strapping (0, 3, 45, 46),
@@ -107,6 +116,96 @@ void updateDisplay() {
   Serial.printf("Display updated at %lu ms\n", millis());
 }
 
+bool connectWifi(uint32_t timeout_ms) {
+  Serial.printf("Connecting to Wi-Fi SSID '%s'...\n", WIFI_SSID);
+  WiFi.setSleep(false); // To not loss esp now packets
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  unsigned long start_time = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - start_time >= timeout_ms) {
+      Serial.println("\nWi-Fi connection timeout.");
+      return false;
+    }
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.printf("\nConnected to Wi-Fi. IP address: %s\n", WiFi.localIP().toString().c_str());
+  Serial.printf("Wi-Fi channel: %ld\n", WiFi.channel());
+  Serial.printf("Wi-Fi RSSI: %d dBm\n", WiFi.RSSI());
+  return true;
+}
+
+bool fetchWeather(Weather &out) {
+  // Fetch weather data from OpenMeteo API
+  // Request url
+  char url[320];
+  if (snprintf(url, sizeof(url), "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&current=temperature_2m,weather_code&timezone=Europe%%2FRome&forecast_days=%d", HOME_LAT, HOME_LON, FORECAST_DAYS) >= sizeof(url)) {
+    Serial.println("URL Truncated");
+    return false;
+  }
+  Serial.printf("Fetching weather data from: %s\n", url);
+
+  WiFiClientSecure client;
+  client.setInsecure(); // Disable SSL certificate verification, temporarily for testing
+  HTTPClient http;
+  if (!http.begin(client, url)) {
+    Serial.println("Failed to begin HTTP request");
+    return false;
+  }
+  http.setConnectTimeout(5000); // 5 seconds
+  http.setTimeout(5000); // 5 seconds
+  int httpCode = http.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    Serial.printf("HTTP GET failed with code %d, error: %s\n", httpCode, http.errorToString(httpCode).c_str());
+    http.end();
+    return false;
+  }
+  Serial.println("HTTP GET successful.");
+  JsonDocument doc; 
+  DeserializationError error = deserializeJson(doc, http.getString());
+  if (error) {
+    Serial.printf("JSON deserialization failed: %s\n", error.c_str());
+    http.end();
+    return false;
+  }
+  Weather tmp_weather{};
+  if (!doc["current"]["temperature_2m"].is<float>()|| doc["daily"]["temperature_2m_max"].size() < FORECAST_DAYS) {
+    Serial.println("Weather data is missing in the JSON response.");
+    http.end();
+    return false;
+  }
+  tmp_weather.current_temperature = doc["current"]["temperature_2m"].as<float>();
+  tmp_weather.current_weather_code = doc["current"]["weather_code"].as<uint8_t>();
+  for (uint8_t i = 0; i < FORECAST_DAYS; ++i) {
+    tmp_weather.forecasted_days[i].max_temperature = doc["daily"]["temperature_2m_max"][i].as<float>();
+    tmp_weather.forecasted_days[i].min_temperature = doc["daily"]["temperature_2m_min"][i].as<float>();
+    tmp_weather.forecasted_days[i].precipitation_probability = doc["daily"]["precipitation_probability_max"][i].as<uint8_t>();
+    tmp_weather.forecasted_days[i].weather_code = doc["daily"]["weather_code"][i].as<uint8_t>();
+  }
+  tmp_weather.fetched_at_ms = millis();
+  tmp_weather.valid = true;
+  out = tmp_weather;
+  http.end();
+  return true;
+}
+
+void printWeather(const Weather &weather) {
+  if (!weather.valid) {
+    Serial.println("Weather data is invalid.");
+    return;
+  }
+  Serial.printf("Now:      %.1f C, code %d\n", weather.current_temperature, weather.current_weather_code);
+  for (uint8_t i = 0; i < FORECAST_DAYS; ++i) {
+    const DayForecast &d = weather.forecasted_days[i];
+    Serial.printf("%-9s max %.1f C, min %.1f C, rain %d%%, code %d\n",
+                  i == 0 ? "Today:" : "Tomorrow:",
+                  d.max_temperature, d.min_temperature, d.precipitation_probability, d.weather_code);
+  }
+  Serial.printf("Fetched at %lu ms\n", weather.fetched_at_ms);
+}
+
+
+
 
 void setup() {
   Serial.begin(115200);
@@ -125,11 +224,14 @@ void setup() {
     }
   }
 
+  if (!connectWifi(10000)) { // connect to Wi-Fi with a 10-second timeout
+    Serial.println("Failed to connect to Wi-Fi.");
+  }
 
   // Every esp_* call returns an esp_err_t: if one fails, check() says which one and stops
-  check(esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE), "esp_wifi_set_channel");
-  check(esp_now_init(), "esp_now_init");    
-  check(esp_now_register_recv_cb(onReceive), "esp_now_register_recv_cb");
+  //check(esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE), "esp_wifi_set_channel");
+  //check(esp_now_init(), "esp_now_init");    
+  //check(esp_now_register_recv_cb(onReceive), "esp_now_register_recv_cb");
 
   uint8_t mac[6]= {};
   if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK){
@@ -160,6 +262,28 @@ void setup() {
 }
 
 void loop() {
+  // The core reconnects on its own: here we only log state changes
+  static bool was_connected = false;
+  bool connected = (WiFi.status() == WL_CONNECTED);
+  if (connected != was_connected) {
+    Serial.println(connected ? "Wi-Fi connected." : "Wi-Fi lost, the core is reconnecting...");
+    was_connected = connected;
+  }
+
+  if (connected) {
+    unsigned long interval = last_fetch_ok ? WEATHER_FETCH_INTERVAL_MS : WEATHER_RETRY_INTERVAL_MS;
+    if (!weather_fetch_attempted || millis() - last_weather_fetch_time >= interval) {
+      last_fetch_ok = fetchWeather(last_weather); // on failure last_weather keeps the old data
+      last_weather_fetch_time = millis();
+      weather_fetch_attempted = true;
+      if (last_fetch_ok) {
+        printWeather(last_weather);
+      } else {
+        Serial.printf("Weather fetch failed, retrying in %lu s.\n", WEATHER_RETRY_INTERVAL_MS / 1000);
+      }
+    }
+  }
+
   queue_element elem;
 
   if (xQueueReceive(queue, &elem, pdMS_TO_TICKS(1000)) == pdTRUE) {
