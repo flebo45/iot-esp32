@@ -1,18 +1,18 @@
-// Dashboard IoT: riceve le misure del C6 via ESP-NOW e le stampa in seriale e sul display e-paper (milestone 3).
+// Dashboard IoT: riceve le misure del C6 via ESP-NOW, il meteo da Open-Meteo e l'ora via NTP, e le mostra sul display e-paper (layout in layout.cpp).
 // Hardware: ESP32-S3 (DevKitC-1 o compatibile) + e-Paper Driver HAT Waveshare.
 // Collegamenti: vedi ../docs/collegamenti.md
 
 #include <Arduino.h>
 #include <SPI.h>
 #include <GxEPD2_BW.h>
-#include <Fonts/FreeSansBold24pt7b.h>
-#include <Fonts/FreeSans12pt7b.h>
 #include <esp_wifi.h>
 #include <WiFi.h>
 #include "measure.h"
 #include "secrets.h"
 #include "esp_check.h"
 #include "weather.h"
+#include "clock.h"
+#include "layout.h"
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <WiFiClientSecure.h>
@@ -29,6 +29,8 @@ bool has_received = false;
 queue_element last_queue_element_received;
 unsigned long last_queue_element_received_time = 0;
 unsigned long last_display_update_time = 0;
+bool display_has_measure = false; // the screen already shows a packet from the C6
+constexpr unsigned long DISPLAY_REFRESH_MS = 180000; // full refresh every 180 s (step 4d: partial + hourly full)
 
 Weather last_weather; // last weather data fetched from OpenMeteo API
 constexpr unsigned long WEATHER_FETCH_INTERVAL_MS = 30UL * 60 * 1000; // after a successful fetch (for tests: 60UL * 1000)
@@ -36,6 +38,10 @@ constexpr unsigned long WEATHER_RETRY_INTERVAL_MS = 60UL * 1000;      // after a
 unsigned long last_weather_fetch_time = 0; // millis() of the last attempt, successful or not
 bool weather_fetch_attempted = false;      // false until the first attempt
 bool last_fetch_ok = false;                // outcome of the last attempt (last_weather.valid = "we have data")
+
+// Time (step 4a): helpers in clock.h
+bool time_synced = false;   // true from the first NTP sync on (only used to log it once)
+time_t last_data_time = 0;  // local time of the last ESP-NOW packet, 0 if received before the first sync
 
 
 // Pin SPI (FSPI di default dello S3) e di controllo. Evitati i pin di strapping (0, 3, 45, 46),
@@ -77,41 +83,24 @@ void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
 }
 
 
-// Scrive un testo centrato orizzontalmente con la baseline a quota y.
-void drawCentered(const char *text, const GFXfont *font, int16_t y) {
-  display.setFont(font);
-  int16_t x1, y1;
-  uint16_t w, h;
-  display.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
-  display.setCursor((display.width() - w) / 2 - x1, y);
-  display.print(text);
-}
-
-void drawMeasureOnDisplay(const queue_element &elem, const unsigned long data_age_ms) {
-  display.fillScreen(GxEPD_WHITE);
-  display.drawRect(16, 16, display.width() - 32, display.height() - 32, GxEPD_BLACK);
-  char buffer[64];
-  snprintf(buffer, sizeof(buffer), "#%lu", (unsigned long) elem.measure.counter);
-  drawCentered(buffer, &FreeSansBold24pt7b, FreeSansBold24pt7b.yAdvance + 16);
-  snprintf(buffer, sizeof(buffer), "T=%.1f C", elem.measure.temperature);
-  drawCentered(buffer, &FreeSansBold24pt7b, FreeSansBold24pt7b.yAdvance * 2 + 16);
-  snprintf(buffer, sizeof(buffer), "H=%.0f %%", elem.measure.humidity);
-  drawCentered(buffer, &FreeSansBold24pt7b, FreeSansBold24pt7b.yAdvance * 3 + 16);
-  snprintf(buffer, sizeof(buffer), "P=%.1f hPa", elem.measure.pressure);
-  drawCentered(buffer, &FreeSansBold24pt7b, FreeSansBold24pt7b.yAdvance * 4 + 16);
-  snprintf(buffer, sizeof(buffer), "RSSI=%d dBm", elem.rssi);
-  drawCentered(buffer, &FreeSansBold24pt7b, FreeSansBold24pt7b.yAdvance * 5 + 16);
-  snprintf(buffer, sizeof(buffer), "Data age: %lu s", data_age_ms / 1000);
-  drawCentered(buffer, &FreeSansBold24pt7b, FreeSansBold24pt7b.yAdvance * 6 + 16);
-}
-
 void updateDisplay() {
   Serial.printf("Updating display at %lu ms\n", millis());
+  // Snapshot of the state, built once: the page loop below only draws it
+  DashboardState state;
+  state.has_measure = has_received;
+  state.measure = last_queue_element_received.measure;
+  state.measure_time = last_data_time;
+  state.weather = last_weather;
+  state.wifi_connected = (WiFi.status() == WL_CONNECTED);
+  state.wifi_channel = WiFi.channel();
+
+  display.setFullWindow();
   display.firstPage();
   do {
-    drawMeasureOnDisplay(last_queue_element_received, millis() - last_queue_element_received_time);
+    drawDashboard(state);
   } while (display.nextPage());
   last_display_update_time = millis();
+  display_has_measure = has_received;
   display.hibernate();  // il pannello non va lasciato alimentato tra un refresh e l'altro
   Serial.printf("Display updated at %lu ms\n", millis());
 }
@@ -183,6 +172,7 @@ bool fetchWeather(Weather &out) {
     tmp_weather.forecasted_days[i].weather_code = doc["daily"]["weather_code"][i].as<uint8_t>();
   }
   tmp_weather.fetched_at_ms = millis();
+  tmp_weather.fetched_at = syncedNow();
   tmp_weather.valid = true;
   out = tmp_weather;
   http.end();
@@ -201,8 +191,11 @@ void printWeather(const Weather &weather) {
                   i == 0 ? "Today:" : "Tomorrow:",
                   d.max_temperature, d.min_temperature, d.precipitation_probability, d.weather_code);
   }
-  Serial.printf("Fetched at %lu ms\n", weather.fetched_at_ms);
+  char hm[6];
+  formatHM(weather.fetched_at, hm, sizeof(hm));
+  Serial.printf("Fetched at %s (%lu ms)\n", hm, weather.fetched_at_ms);
 }
+
 
 
 
@@ -228,6 +221,9 @@ void setup() {
     Serial.println("Failed to connect to Wi-Fi.");
   }
 
+  // Called even if Wi-Fi failed: the SNTP client keeps trying and syncs when the network comes back
+  configTzTime(TIMEZONE, NTP_SERVER);
+
   // Every esp_* call returns an esp_err_t: if one fails, check() says which one and stops
   check(esp_now_init(), "esp_now_init");    
   check(esp_now_register_recv_cb(onReceive), "esp_now_register_recv_cb");
@@ -246,21 +242,22 @@ void setup() {
   display.init(115200, true, 2, false);
   display.setRotation(0);  // orizzontale, 800x480
   display.setTextColor(GxEPD_BLACK);
-  display.setFullWindow();
-
-  display.firstPage();
-  do {
-    display.fillScreen(GxEPD_WHITE);
-    display.drawRect(16, 16, display.width() - 32, display.height() - 32, GxEPD_BLACK);
-    drawCentered("In attesa di dati...", &FreeSansBold24pt7b, display.height() / 2);
-    drawCentered("Progetto IoT", &FreeSans12pt7b, display.height() / 2 + 48);
-    drawCentered(PANEL_NAME, &FreeSans12pt7b, display.height() - 40);
-  } while (display.nextPage());
-
-  display.hibernate();  // il pannello non va lasciato alimentato tra un refresh e l'altro
+  layoutBegin(display);
+  updateDisplay();  // first screen: "in attesa del nodo esterno", weather not available yet
 }
 
 void loop() {
+  // Log the first NTP sync once
+  if (!time_synced) {
+    tm now_local;
+    if (nowLocal(now_local)) {
+      time_synced = true;
+      char date[40];
+      formatDate(now_local, date, sizeof(date));
+      Serial.printf("Ora sincronizzata: %s %02d:%02d:%02d\n", date, now_local.tm_hour, now_local.tm_min, now_local.tm_sec);
+    }
+  }
+
   // The core reconnects on its own: here we only log state changes
   static bool was_connected = false;
   bool connected = (WiFi.status() == WL_CONNECTED);
@@ -303,10 +300,12 @@ void loop() {
     last_measure_counter = elem.measure.counter;
     last_queue_element_received = elem;
     last_queue_element_received_time = millis();
+    last_data_time = syncedNow();
   }
 
-  if (has_received && (last_display_update_time == 0 || millis() - last_display_update_time >= 180000)) {
-    // Update display every 180 seconds if at least one packet has been received
+  // First packet: show it at once; then a refresh every 180 s, even without new data
+  bool first_measure = has_received && !display_has_measure;
+  if (first_measure || millis() - last_display_update_time >= DISPLAY_REFRESH_MS) {
     updateDisplay();
   }
 }
