@@ -229,9 +229,8 @@ void setup() {
   }
 
   // Every esp_* call returns an esp_err_t: if one fails, check() says which one and stops
-  //check(esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE), "esp_wifi_set_channel");
-  //check(esp_now_init(), "esp_now_init");    
-  //check(esp_now_register_recv_cb(onReceive), "esp_now_register_recv_cb");
+  check(esp_now_init(), "esp_now_init");    
+  check(esp_now_register_recv_cb(onReceive), "esp_now_register_recv_cb");
 
   uint8_t mac[6]= {};
   if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK){
@@ -296,6 +295,8 @@ void loop() {
       Serial.printf(" #%lu OK. T=%.2f C, H=%.2f %%, P=%.2f hPa, MAC: %02X:%02X:%02X:%02X:%02X:%02X, RSSI: %d\n", (unsigned long)elem.measure.counter, elem.measure.temperature, elem.measure.humidity, elem.measure.pressure, elem.sender_mac[0], elem.sender_mac[1], elem.sender_mac[2], elem.sender_mac[3], elem.sender_mac[4], elem.sender_mac[5], elem.rssi);
     } else if (elem.measure.counter > last_measure_counter + 1) {
       Serial.printf("#%lu received, but %lu packets were lost. T=%.2f C, H=%.2f %%, P=%.2f hPa, MAC: %02X:%02X:%02X:%02X:%02X:%02X, RSSI: %d\n", (unsigned long)elem.measure.counter, (unsigned long)(elem.measure.counter - last_measure_counter - 1), elem.measure.temperature, elem.measure.humidity, elem.measure.pressure, elem.sender_mac[0], elem.sender_mac[1], elem.sender_mac[2], elem.sender_mac[3], elem.sender_mac[4], elem.sender_mac[5], elem.rssi);
+    } else if(elem.measure.counter == last_measure_counter){
+      Serial.printf("Duplicate packet #%lu received. T=%.2f C, H=%.2f %%, P=%.2f hPa, MAC: %02X:%02X:%02X:%02X:%02X:%02X, RSSI: %d\n", (unsigned long)elem.measure.counter, elem.measure.temperature, elem.measure.humidity, elem.measure.pressure, elem.sender_mac[0], elem.sender_mac[1], elem.sender_mac[2], elem.sender_mac[3], elem.sender_mac[4], elem.sender_mac[5], elem.rssi);
     } else if (elem.measure.counter <= last_measure_counter) {
       Serial.printf("C6 Reboot: #%lu (last was #%lu). T=%.2f C, H=%.2f %%, P=%.2f hPa, MAC: %02X:%02X:%02X:%02X:%02X:%02X, RSSI: %d\n", (unsigned long)elem.measure.counter, (unsigned long)last_measure_counter, elem.measure.temperature, elem.measure.humidity, elem.measure.pressure, elem.sender_mac[0], elem.sender_mac[1], elem.sender_mac[2], elem.sender_mac[3], elem.sender_mac[4], elem.sender_mac[5], elem.rssi);
     }

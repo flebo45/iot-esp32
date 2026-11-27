@@ -18,12 +18,66 @@ uint32_t measure_counter = 0; // Counter for the number of measurements taken
 volatile bool send_done = false; // true when the send callback for the last packet has arrived
 volatile esp_now_send_status_t last_send_status = ESP_NOW_SEND_FAIL; // MAC-level result of the last packet
 
+// Global for channel
+uint8_t current_channel = 0;
+
+
 Adafruit_BME280 bme;
 
 void onSent(const esp_now_send_info_t *info, esp_now_send_status_t status) {
     // Runs in the Wi-Fi task: only copy the result, no Serial here
     last_send_status = status;
     send_done = true; // written last, so when loop() sees it the status is already set
+}
+
+bool sendMeasure(const Measure& measure) {
+    // 1. Lower the flag BEFORE sending: from now on, send_done == true can only mean "this packet"
+    send_done = false;
+
+    // 2. Return value of esp_now_send(): ESP_OK only means "queued", not "delivered"
+    esp_err_t err = esp_now_send(DASHBOARD_ADDRESS, (uint8_t *)&measure, sizeof(Measure));
+    if (err != ESP_OK) {
+        Serial.printf("#%lu NOT QUEUED: %s\n", (unsigned long)measure.counter, esp_err_to_name(err));
+        return false; // no callback will arrive for a packet that was never queued
+    }
+
+    // 3. Wait for the send callback, at most 100 ms
+    unsigned long start_time = millis();
+    while (!send_done && (millis() - start_time < 100)) {
+        delay(1);
+    }
+
+    // 4. Only now the status refers to this packet: SUCCESS = the S3 radio sent the MAC ACK
+    if (!send_done) {
+        Serial.printf("#%lu TIMEOUT\n", (unsigned long)measure.counter);
+        return false;
+    } else if (last_send_status == ESP_NOW_SEND_SUCCESS) {
+        Serial.printf("#%lu SUCCESS\n", (unsigned long)measure.counter);
+        return true;
+    } else {
+        Serial.printf("#%lu FAIL\n", (unsigned long)measure.counter);
+        return false;
+    }
+}
+
+bool findChannel(const Measure& measure){
+    //from 1 to 13 do the esp_wifi_set_channel() and the send measure. At the first success save the channel in the global current_channel and exit.
+    for (int i = 1; i <= 13; i++) {
+        esp_err_t err = esp_wifi_set_channel(i, WIFI_SECOND_CHAN_NONE);
+        Serial.printf("Trying channel %d\n", i);
+        if (err != ESP_OK) {
+            Serial.printf("Failed to set channel %d\n", i);
+            continue;
+        }
+        
+        if (sendMeasure(measure)) {
+            current_channel = i;
+            Serial.printf("Found correct channel: %d\n", current_channel);
+            return true;
+        }
+    }
+    Serial.println("Failed to find a correct channel.");
+    return false;
 }
 
 void setup() {
@@ -52,13 +106,12 @@ void setup() {
 
     WiFi.mode(WIFI_STA);
     // Every esp_* call returns an esp_err_t: if one fails, check() says which one and stops
-    check(esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE), "esp_wifi_set_channel");
     check(esp_now_init(), "esp_now_init");
     check(esp_now_register_send_cb(onSent), "esp_now_register_send_cb");
 
     esp_now_peer_info_t peerInfo = {};
     memcpy(peerInfo.peer_addr, DASHBOARD_ADDRESS, 6);
-    peerInfo.channel = ESPNOW_CHANNEL;
+    peerInfo.channel = 0; // use the current channel
     peerInfo.encrypt = false;
     peerInfo.ifidx = WIFI_IF_STA;
     check(esp_now_add_peer(&peerInfo), "esp_now_add_peer");
@@ -98,30 +151,21 @@ void loop() {
     Serial.print(pressure);
     Serial.println(" hPa");
 
-    // 1. Lower the flag BEFORE sending: from now on, send_done == true can only mean "this packet"
-    send_done = false;
-
-    // 2. Return value of esp_now_send(): ESP_OK only means "queued", not "delivered"
-    esp_err_t err = esp_now_send(DASHBOARD_ADDRESS, (uint8_t *)&measure, sizeof(Measure));
-    if (err != ESP_OK) {
-        Serial.printf("#%lu NOT QUEUED: %s\n", (unsigned long)measure.counter, esp_err_to_name(err));
-        delay(5000);
-        return; // no callback will arrive for a packet that was never queued
-    }
-
-    // 3. Wait for the send callback, at most 100 ms
-    unsigned long start_time = millis();
-    while (!send_done && (millis() - start_time < 100)) {
-        delay(1);
-    }
-
-    // 4. Only now the status refers to this packet: SUCCESS = the S3 radio sent the MAC ACK
-    if (!send_done) {
-        Serial.printf("#%lu TIMEOUT\n", (unsigned long)measure.counter);
-    } else if (last_send_status == ESP_NOW_SEND_SUCCESS) {
-        Serial.printf("#%lu SUCCESS\n", (unsigned long)measure.counter);
+    if(current_channel != 0){
+        esp_err_t err = esp_wifi_set_channel(current_channel, WIFI_SECOND_CHAN_NONE);
+        if (err != ESP_OK) {
+            Serial.printf("Failed to set channel %d\n", current_channel);
+            findChannel(measure); // Try to find the correct channel again
+        } else {
+            if (sendMeasure(measure)) {
+                Serial.printf("Success on channel %d\n", current_channel);
+            } else {
+                Serial.printf("Failed to send measure on channel %d\n", current_channel);
+                findChannel(measure); // Try to find the correct channel again
+            }
+        }
     } else {
-        Serial.printf("#%lu FAIL\n", (unsigned long)measure.counter);
+        findChannel(measure); // Try to find the correct channel if not set
     }
 
     delay(5000); // Wait for 5 seconds before the next reading
