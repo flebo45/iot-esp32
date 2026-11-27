@@ -13,6 +13,7 @@
 #include "weather.h"
 #include "clock.h"
 #include "layout.h"
+#include "certs.h"
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <WiFiClientSecure.h>
@@ -28,16 +29,31 @@ bool has_received = false;
 
 queue_element last_queue_element_received;
 unsigned long last_queue_element_received_time = 0;
-unsigned long last_display_update_time = 0;
-bool display_has_measure = false; // the screen already shows a packet from the C6
-constexpr unsigned long DISPLAY_REFRESH_MS = 180000; // full refresh every 180 s (step 4d: partial + hourly full)
+
+// Display refresh policy (step 4d, theory in teoria/spi-e-paper.md):
+// - full refresh: at boot, first packet, day change (also right after the first NTP sync), new weather,
+//   at least every hour, and after MAX_PARTIALS partial refreshes (ghosting);
+// - partial refresh of ZONE_OUTSIDE only: when a new packet arrived;
+// - never two refreshes closer than MIN_REFRESH_INTERVAL_MS (Waveshare: 180 s), except first packet and day change.
+constexpr unsigned long MIN_REFRESH_INTERVAL_MS = 180UL * 1000;
+constexpr unsigned long FULL_REFRESH_INTERVAL_MS = 60UL * 60 * 1000;  // for tests: 6UL * 60 * 1000
+constexpr uint8_t MAX_PARTIALS = 10;
+unsigned long last_refresh_ms = 0;       // millis() of the last refresh, full or partial
+unsigned long last_full_refresh_ms = 0;  // millis() of the last full refresh
+uint8_t partials_since_full = 0;
+int shown_mday = -1;                     // day of the month in the header; -1 = date not shown yet
+bool display_has_measure = false;        // the screen already shows a packet from the C6
+bool measure_pending = false;            // a packet arrived after the last refresh
+bool full_pending = false;               // new weather to show
 
 Weather last_weather; // last weather data fetched from OpenMeteo API
-constexpr unsigned long WEATHER_FETCH_INTERVAL_MS = 30UL * 60 * 1000; // after a successful fetch (for tests: 60UL * 1000)
+constexpr unsigned long WEATHER_FETCH_INTERVAL_MS = 60UL * 60 * 1000; // after a successful fetch, one per hour (for tests: 60UL * 1000)
 constexpr unsigned long WEATHER_RETRY_INTERVAL_MS = 60UL * 1000;      // after a failed fetch
 unsigned long last_weather_fetch_time = 0; // millis() of the last attempt, successful or not
 bool weather_fetch_attempted = false;      // false until the first attempt
 bool last_fetch_ok = false;                // outcome of the last attempt (last_weather.valid = "we have data")
+int weather_mday = -1;                     // day of the month of the last successful fetch (-1 = unknown)
+constexpr unsigned long FIRST_FETCH_MAX_WAIT_MS = 30UL * 1000; // first fetch waits for NTP at most this long (for "meteo delle")
 
 // Time (step 4a): helpers in clock.h
 bool time_synced = false;   // true from the first NTP sync on (only used to log it once)
@@ -83,9 +99,8 @@ void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
 }
 
 
-void updateDisplay() {
-  Serial.printf("Updating display at %lu ms\n", millis());
-  // Snapshot of the state, built once: the page loop below only draws it
+// Snapshot of what the screen shows, built once: the page loops below only draw it
+DashboardState buildState() {
   DashboardState state;
   state.has_measure = has_received;
   state.measure = last_queue_element_received.measure;
@@ -93,16 +108,76 @@ void updateDisplay() {
   state.weather = last_weather;
   state.wifi_connected = (WiFi.status() == WL_CONNECTED);
   state.wifi_channel = WiFi.channel();
+  return state;
+}
 
+void fullRefresh(const char *reason) {
+  unsigned long start = millis();
+  DashboardState state = buildState();
   display.setFullWindow();
   display.firstPage();
   do {
     drawDashboard(state);
   } while (display.nextPage());
-  last_display_update_time = millis();
+  // powerOff() and not hibernate(): hibernate() wipes the controller RAM, and the partial refresh compares
+  // the new image with the old one stored there. powerOff() switches off the high-voltage booster, which is
+  // what protects the panel; the extra consumption is irrelevant on USB power.
+  display.powerOff();
+
+  tm now_local;
+  shown_mday = nowLocal(now_local) ? now_local.tm_mday : -1;
   display_has_measure = has_received;
-  display.hibernate();  // il pannello non va lasciato alimentato tra un refresh e l'altro
-  Serial.printf("Display updated at %lu ms\n", millis());
+  measure_pending = false;
+  full_pending = false;
+  partials_since_full = 0;
+  last_refresh_ms = last_full_refresh_ms = millis();
+  Serial.printf("Full refresh (%s): %lu ms\n", reason, millis() - start);
+}
+
+void partialRefresh() {
+  unsigned long start = millis();
+  DashboardState state = buildState();
+  // Only the outside zone; x and w are multiples of 8, so the panel updates exactly this rectangle
+  display.setPartialWindow(ZONE_OUTSIDE.x, ZONE_OUTSIDE.y, ZONE_OUTSIDE.w, ZONE_OUTSIDE.h);
+  display.firstPage();
+  do {
+    drawOutside(state);
+  } while (display.nextPage());
+  display.powerOff();
+
+  measure_pending = false;
+  partials_since_full++;
+  last_refresh_ms = millis();
+  Serial.printf("Partial refresh %u/%u: %lu ms\n", partials_since_full, MAX_PARTIALS, millis() - start);
+}
+
+// Called at every loop(): decides whether to refresh, and how
+void refreshDisplayIfNeeded() {
+  unsigned long now = millis();
+  tm now_local;
+  bool synced = nowLocal(now_local);
+
+  // Urgent: they change what the screen means, so no 180 s wait
+  if (has_received && !display_has_measure) {
+    fullRefresh("first packet");
+    return;
+  }
+  if (synced && now_local.tm_mday != shown_mday) {
+    fullRefresh(shown_mday == -1 ? "clock synced" : "new day");
+    return;
+  }
+
+  if (now - last_refresh_ms < MIN_REFRESH_INTERVAL_MS) return;
+
+  if (full_pending) {
+    fullRefresh("new weather");
+  } else if (now - last_full_refresh_ms >= FULL_REFRESH_INTERVAL_MS) {
+    fullRefresh("hourly");
+  } else if (measure_pending && partials_since_full >= MAX_PARTIALS) {
+    fullRefresh("too many partials");
+  } else if (measure_pending) {
+    partialRefresh();
+  }
 }
 
 bool connectWifi(uint32_t timeout_ms) {
@@ -135,7 +210,7 @@ bool fetchWeather(Weather &out) {
   Serial.printf("Fetching weather data from: %s\n", url);
 
   WiFiClientSecure client;
-  client.setInsecure(); // Disable SSL certificate verification, temporarily for testing
+  client.setCACert(LETSENCRYPT_ROOT_CA); // the server must prove it is api.open-meteo.com (certs.h)
   HTTPClient http;
   if (!http.begin(client, url)) {
     Serial.println("Failed to begin HTTP request");
@@ -243,7 +318,7 @@ void setup() {
   display.setRotation(0);  // orizzontale, 800x480
   display.setTextColor(GxEPD_BLACK);
   layoutBegin(display);
-  updateDisplay();  // first screen: "in attesa del nodo esterno", weather not available yet
+  fullRefresh("boot");  // first screen: "in attesa del nodo esterno", weather not available yet
 }
 
 void loop() {
@@ -266,14 +341,24 @@ void loop() {
     was_connected = connected;
   }
 
-  if (connected) {
+  // Weather: once an hour; at once after midnight (today/tomorrow shift); the first fetch waits for the
+  // clock (at most FIRST_FETCH_MAX_WAIT_MS) so that "meteo delle" has a time
+  tm today;
+  bool clock_ok = nowLocal(today);
+  // Only after a successful fetch: if the midnight fetch fails, the normal 1-minute retry takes over
+  // (otherwise new_day would stay true and fetch at every loop)
+  bool new_day = last_fetch_ok && clock_ok && weather_mday != -1 && today.tm_mday != weather_mday;
+  bool may_fetch = weather_fetch_attempted || clock_ok || millis() >= FIRST_FETCH_MAX_WAIT_MS;
+  if (connected && may_fetch) {
     unsigned long interval = last_fetch_ok ? WEATHER_FETCH_INTERVAL_MS : WEATHER_RETRY_INTERVAL_MS;
-    if (!weather_fetch_attempted || millis() - last_weather_fetch_time >= interval) {
+    if (!weather_fetch_attempted || new_day || millis() - last_weather_fetch_time >= interval) {
       last_fetch_ok = fetchWeather(last_weather); // on failure last_weather keeps the old data
       last_weather_fetch_time = millis();
       weather_fetch_attempted = true;
       if (last_fetch_ok) {
         printWeather(last_weather);
+        weather_mday = clock_ok ? today.tm_mday : -1;
+        full_pending = true;
       } else {
         Serial.printf("Weather fetch failed, retrying in %lu s.\n", WEATHER_RETRY_INTERVAL_MS / 1000);
       }
@@ -301,11 +386,8 @@ void loop() {
     last_queue_element_received = elem;
     last_queue_element_received_time = millis();
     last_data_time = syncedNow();
+    measure_pending = true;
   }
 
-  // First packet: show it at once; then a refresh every 180 s, even without new data
-  bool first_measure = has_received && !display_has_measure;
-  if (first_measure || millis() - last_display_update_time >= DISPLAY_REFRESH_MS) {
-    updateDisplay();
-  }
+  refreshDisplayIfNeeded();
 }

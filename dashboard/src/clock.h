@@ -1,6 +1,7 @@
 #pragma once
 // Local time from NTP (milestone 4, step 4a).
-// configTzTime() starts the SNTP client: it syncs as soon as the network is up and then every hour.
+// configTzTime() starts the SNTP client: it syncs as soon as the network is up and then every 3 hours
+// (CONFIG_LWIP_SNTP_UPDATE_DELAY in the core).
 // After the first sync the internal clock keeps running even without Wi-Fi; after a reboot it restarts from 1970.
 
 #include <Arduino.h>
