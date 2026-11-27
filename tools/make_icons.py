@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Generate dashboard/src/icons.h: weather icons as 1-bit bitmaps for the e-paper (milestone 4, step 4c).
+
+Source: Material Symbols Outlined by Google (Apache License 2.0),
+https://github.com/google/material-design-icons. The font is downloaded once into tools/.cache/ (ignored by Git).
+
+Usage (from the repository root):  python3 tools/make_icons.py [--preview preview.png]
+Requires Pillow (pip install pillow). Re-run it after changing ICONS, SIZE or the font axes.
+"""
+
+import argparse
+import pathlib
+import urllib.request
+
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CACHE = ROOT / "tools" / ".cache"
+OUTPUT = ROOT / "dashboard" / "src" / "icons.h"
+
+BASE_URL = "https://raw.githubusercontent.com/google/material-design-icons/master/variablefont/"
+FONT_NAME = "MaterialSymbolsOutlined%5BFILL%2CGRAD%2Copsz%2Cwght%5D"
+
+SIZE = 64  # icon side in pixels (multiple of 8: whole bytes per row)
+MARGIN = 2  # free pixels on every side: the font size is chosen so that every icon fits (see fit_font_size())
+# Variable font axes. Outlined (FILL 0) with bold lines (wght 700): compared with filled and wght 500 on
+# 2026-11-27, it keeps the details (drops, flakes) readable in 1 bit
+AXES = {"FILL": 0, "GRAD": 0, "opsz": 48, "wght": 700}
+THRESHOLD = 128  # anti-aliased grey -> black or white
+
+# C identifier suffix -> Material Symbols name. The mapping from WMO codes is in weather.h (weatherIcon()).
+ICONS = {
+    "CLEAR": "clear_day",
+    "PARTLY_CLOUDY": "partly_cloudy_day",
+    "CLOUDY": "cloud",
+    "FOG": "foggy",
+    "RAIN": "rainy",               # also drizzle and showers: rainy_light/heavy have no cloud, out of style
+    "FREEZING_RAIN": "weather_mix",
+    "SNOW": "weather_snowy",
+    "THUNDERSTORM": "thunderstorm",  # also with hail: weather_hail looks like weather_mix in 1 bit
+    "UNKNOWN": "question_mark",
+}
+
+
+def download(name: str) -> pathlib.Path:
+    path = CACHE / name
+    if not path.exists():
+        CACHE.mkdir(parents=True, exist_ok=True)
+        ext = name.rsplit(".", 1)[1]
+        print(f"Downloading {name}...")
+        urllib.request.urlretrieve(f"{BASE_URL}{FONT_NAME}.{ext}", path)
+    return path
+
+
+def load_codepoints(path: pathlib.Path) -> dict:
+    codepoints = {}
+    for line in path.read_text().splitlines():
+        name, code = line.split()
+        codepoints[name] = int(code, 16)
+    return codepoints
+
+
+def load_font(path: pathlib.Path, size: int) -> ImageFont.FreeTypeFont:
+    font = ImageFont.truetype(str(path), size)
+    names = [axis["name"].decode() if isinstance(axis["name"], bytes) else axis["name"]
+             for axis in font.get_variation_axes()]
+    # Axis names in the font are "Fill", "Grade", "Optical size", "Weight": map them to the AXES keys
+    aliases = {"fill": "FILL", "grade": "GRAD", "optical size": "opsz", "weight": "wght"}
+    font.set_variation_by_axes([AXES[aliases.get(n.lower(), n)] for n in names])
+    return font
+
+
+def render_large(font: ImageFont.FreeTypeFont, codepoint: int) -> Image.Image:
+    # Drawn on a canvas twice as big, so nothing is cut: the SIZE x SIZE icon is its central square
+    img = Image.new("L", (2 * SIZE, 2 * SIZE), 255)
+    ImageDraw.Draw(img).text((SIZE, SIZE), chr(codepoint), font=font, fill=0, anchor="mm")
+    return img.point(lambda v: 0 if v < THRESHOLD else 255, mode="1")
+
+
+def fits(img: Image.Image) -> bool:
+    # bbox of the ink (getbbox() works on non-zero pixels, so invert first)
+    bbox = Image.eval(img.convert("L"), lambda v: 255 - v).getbbox()
+    if bbox is None:
+        return True
+    lo, hi = SIZE // 2 + MARGIN, SIZE // 2 + SIZE - MARGIN  # central square minus the margin
+    left, top, right, bottom = bbox
+    return left >= lo and top >= lo and right <= hi and bottom <= hi
+
+
+def fit_font_size(font_path: pathlib.Path, codepoints: list) -> int:
+    # Largest font size at which ALL icons fit: one size for all keeps the set consistent
+    # (sun rays and wide clouds are what limits it)
+    for size in range(round(SIZE * 24 / 20), SIZE // 2, -1):
+        font = load_font(font_path, size)
+        if all(fits(render_large(font, cp)) for cp in codepoints):
+            return size
+    raise SystemExit("No font size fits: increase SIZE or reduce MARGIN")
+
+
+def render(font: ImageFont.FreeTypeFont, codepoint: int) -> Image.Image:
+    return render_large(font, codepoint).crop((SIZE // 2, SIZE // 2, SIZE // 2 + SIZE, SIZE // 2 + SIZE))
+
+
+def to_c_array(img: Image.Image) -> list:
+    # Adafruit GFX drawBitmap() format: rows top to bottom, MSB = leftmost pixel, bit 1 = ink
+    data = []
+    for y in range(SIZE):
+        for xb in range(0, SIZE, 8):
+            byte = 0
+            for bit in range(8):
+                if img.getpixel((xb + bit, y)) == 0:
+                    byte |= 0x80 >> bit
+            data.append(byte)
+    return data
+
+
+def write_header(bitmaps: dict) -> None:
+    lines = [
+        "#pragma once",
+        "// GENERATED by tools/make_icons.py: do not edit by hand, re-run the script.",
+        "// Weather icons from Material Symbols Outlined (Google, Apache License 2.0),",
+        f"// {SIZE}x{SIZE} px, 1 bit, Adafruit GFX drawBitmap() format. Axes: "
+        + ", ".join(f"{k} {v}" for k, v in AXES.items()) + ".",
+        "",
+        "#include <Arduino.h>",
+        "",
+        f"constexpr int16_t ICON_SIZE = {SIZE};",
+        "",
+    ]
+    for suffix, data in bitmaps.items():
+        lines.append(f"// {ICONS[suffix]}")
+        lines.append(f"const uint8_t ICON_{suffix}[] PROGMEM = {{")
+        row = SIZE // 8
+        for i in range(0, len(data), row):
+            lines.append("  " + ", ".join(f"0x{b:02X}" for b in data[i:i + row]) + ",")
+        lines.append("};")
+        lines.append("")
+    OUTPUT.write_text("\n".join(lines))
+    print(f"Wrote {OUTPUT.relative_to(ROOT)} ({len(bitmaps)} icons, {SIZE}x{SIZE})")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--preview", help="also save all icons side by side in this PNG")
+    args = parser.parse_args()
+
+    font_path = download("MaterialSymbolsOutlined.ttf")
+    codepoints = load_codepoints(download("MaterialSymbolsOutlined.codepoints"))
+    font_size = fit_font_size(font_path, [codepoints[name] for name in ICONS.values()])
+    print(f"Font size {font_size} px (every icon inside {SIZE}x{SIZE} with {MARGIN} px of margin)")
+    font = load_font(font_path, font_size)
+
+    images = {suffix: render(font, codepoints[name]) for suffix, name in ICONS.items()}
+    write_header({suffix: to_c_array(img) for suffix, img in images.items()})
+
+    if args.preview:
+        sheet = Image.new("1", ((SIZE + 8) * len(images) + 8, SIZE + 16), 1)
+        for i, img in enumerate(images.values()):
+            sheet.paste(img, (8 + i * (SIZE + 8), 8))
+        sheet.save(args.preview)
+        print(f"Preview: {args.preview}")
+
+
+if __name__ == "__main__":
+    main()
