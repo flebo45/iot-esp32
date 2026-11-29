@@ -1,3 +1,6 @@
+// Nodo esterno: FireBeetle 2 ESP32-C6 + BME280.
+// One cycle per wake-up, all in setup(): measure -> send via ESP-NOW -> deep sleep.
+// Only the RTC_DATA_ATTR variables survive deep sleep; everything else is rebuilt at every wake-up.
 #include <Arduino.h>
 #include <Wire.h>
 #include <Adafruit_BME280.h>
@@ -6,28 +9,47 @@
 #include <esp_now.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
-#include "esp_check.h"
+#include <esp_sleep.h>
 
 // PIN
 constexpr int PIN_SDA = 19;
 constexpr int PIN_SCL = 20;
 
-// Global for measurement data
-uint32_t measure_counter = 0; // Counter for the number of measurements taken
-// Written by the send callback (Wi-Fi task), read by loop(): volatile so the compiler re-reads them every time
+// Deep sleep
+constexpr uint32_t SLEEP_INTERVAL_S = 60;      // 60 s for the tests, then 600 (10 min)
+constexpr uint32_t COLD_BOOT_DELAY_MS = 2000;  // only at cold boot: window to open the monitor or flash
+
+// Kept in LP SRAM across deep sleep. The initializer runs only at cold boot (power on, RST, flash)
+RTC_DATA_ATTR uint32_t measure_counter = 0; // +1 per measurement: the dashboard tells holes, duplicates and reboots apart
+RTC_DATA_ATTR uint8_t current_channel = 0;  // last channel that worked ("try and remember"), 0 = unknown
+
+// Written by the send callback (Wi-Fi task), read by setup(): volatile so the compiler re-reads them every time
 volatile bool send_done = false; // true when the send callback for the last packet has arrived
 volatile esp_now_send_status_t last_send_status = ESP_NOW_SEND_FAIL; // MAC-level result of the last packet
 
-// Global for channel
-uint8_t current_channel = 0;
-
-
 Adafruit_BME280 bme;
+
+[[noreturn]] void goToSleep() {
+    // Every path of setup() ends here: on battery, an error must never keep the chip awake
+    Serial.printf("Awake %lu ms, sleeping %lu s\n", millis(), (unsigned long)SLEEP_INTERVAL_S);
+    Serial.flush(); // otherwise the last lines are lost when USB goes down
+    esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_INTERVAL_S * 1000000ULL); // microseconds
+    esp_deep_sleep_start();
+}
+
+// On the battery node an ESP-IDF error must not halt the chip (shared check() would loop forever):
+// print it and sleep, the next wake-up will try again
+void checkOrSleep(esp_err_t err, const char *what) {
+    if (err != ESP_OK) {
+        Serial.printf("%s failed: %s\n", what, esp_err_to_name(err));
+        goToSleep();
+    }
+}
 
 void onSent(const esp_now_send_info_t *info, esp_now_send_status_t status) {
     // Runs in the Wi-Fi task: only copy the result, no Serial here
     last_send_status = status;
-    send_done = true; // written last, so when loop() sees it the status is already set
+    send_done = true; // written last, so when setup() sees it the status is already set
 }
 
 bool sendMeasure(const Measure& measure) {
@@ -60,8 +82,8 @@ bool sendMeasure(const Measure& measure) {
     }
 }
 
-bool findChannel(const Measure& measure){
-    //from 1 to 13 do the esp_wifi_set_channel() and the send measure. At the first success save the channel in the global current_channel and exit.
+bool findChannel(const Measure& measure) {
+    // From 1 to 13: set the channel and send. At the first success remember the channel and stop
     for (int i = 1; i <= 13; i++) {
         esp_err_t err = esp_wifi_set_channel(i, WIFI_SECOND_CHAN_NONE);
         Serial.printf("Trying channel %d\n", i);
@@ -69,31 +91,46 @@ bool findChannel(const Measure& measure){
             Serial.printf("Failed to set channel %d\n", i);
             continue;
         }
-        
+
         if (sendMeasure(measure)) {
             current_channel = i;
             Serial.printf("Found correct channel: %d\n", current_channel);
             return true;
         }
     }
+    // current_channel is left as it was: if the S3 was only off, next time the old channel is tried first
     Serial.println("Failed to find a correct channel.");
     return false;
 }
 
+bool deliver(const Measure& measure) {
+    // "Try and remember": the known channel first, the full search only if it does not work
+    if (current_channel != 0) {
+        esp_err_t err = esp_wifi_set_channel(current_channel, WIFI_SECOND_CHAN_NONE);
+        if (err == ESP_OK && sendMeasure(measure)) {
+            return true;
+        }
+        Serial.printf("Channel %d not working, searching\n", current_channel);
+    }
+    return findChannel(measure);
+}
+
 void setup() {
     Serial.begin(115200);
-    delay(2000);
-    // Initialize I2C communication
-    Wire.begin(PIN_SDA, PIN_SCL);
 
-    // Check if the BME280 sensor is connected
-    if (!bme.begin(0x76, &Wire)) {
-        Serial.println("Could not find a valid BME280 sensor, check wiring!");
-        while (true) {
-            delay(1000); // Infinite loop to halt execution
-        }
+    // Cold boot (power on, RST, flash) or wake-up from the timer?
+    bool cold_boot = esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER;
+    if (cold_boot) {
+        delay(COLD_BOOT_DELAY_MS);
+        Serial.println("Cold boot");
     }
 
+    // 1. Sensor: rebuilt at every wake-up
+    Wire.begin(PIN_SDA, PIN_SCL);
+    if (!bme.begin(0x76, &Wire)) {
+        Serial.println("Could not find a valid BME280 sensor, check wiring!");
+        goToSleep();
+    }
     bme.setSampling(Adafruit_BME280::MODE_FORCED,
                     Adafruit_BME280::SAMPLING_X1,
                     Adafruit_BME280::SAMPLING_X1,
@@ -101,72 +138,39 @@ void setup() {
                     Adafruit_BME280::FILTER_OFF,
                     Adafruit_BME280::STANDBY_MS_0_5);
 
-    Serial.print("BME280 sensor ID: ");
-    Serial.println(bme.sensorID(), HEX);
+    // 2. Measure (in forced mode the BME280 goes back to sleep by itself afterwards)
+    if (!bme.takeForcedMeasurement()) {
+        Serial.println("Failed to take measurement!");
+        goToSleep();
+    }
 
+    Measure measure;
+    measure.version = MEASURE_VERSION;
+    measure.counter = measure_counter++; // incremented even if the send fails: the dashboard sees a hole, which is the truth
+    measure.temperature = bme.readTemperature();
+    measure.humidity = bme.readHumidity();
+    measure.pressure = bme.readPressure() / 100.0F; // Pa -> hPa
+
+    Serial.printf("#%lu T=%.2f C, H=%.2f %%, P=%.2f hPa\n", (unsigned long)measure.counter,
+                  measure.temperature, measure.humidity, measure.pressure);
+
+    // 3. Radio: Wi-Fi in STA mode (needed by ESP-NOW), peer on the current channel
     WiFi.mode(WIFI_STA);
-    // Every esp_* call returns an esp_err_t: if one fails, check() says which one and stops
-    check(esp_now_init(), "esp_now_init");
-    check(esp_now_register_send_cb(onSent), "esp_now_register_send_cb");
+    checkOrSleep(esp_now_init(), "esp_now_init");
+    checkOrSleep(esp_now_register_send_cb(onSent), "esp_now_register_send_cb");
 
     esp_now_peer_info_t peerInfo = {};
     memcpy(peerInfo.peer_addr, DASHBOARD_ADDRESS, 6);
     peerInfo.channel = 0; // use the current channel
     peerInfo.encrypt = false;
     peerInfo.ifidx = WIFI_IF_STA;
-    check(esp_now_add_peer(&peerInfo), "esp_now_add_peer");
+    checkOrSleep(esp_now_add_peer(&peerInfo), "esp_now_add_peer");
 
-    Serial.println("ESP-NOW ready");
+    // 4. Send, then sleep whatever the result
+    deliver(measure);
+    goToSleep();
 }
 
 void loop() {
-
-    if (!bme.takeForcedMeasurement()) {
-        Serial.println("Failed to take measurement!");
-        delay(1000); // Wait for a second before retrying
-        return;
-    }
-
-    // Read temperature, humidity, and pressure from the BME280 sensor
-    float temperature = bme.readTemperature();
-    float humidity = bme.readHumidity();
-    float pressure = bme.readPressure() / 100.0F; // Convert to hPa
-
-    // Prepare the Measure struct
-    Measure measure;
-    measure.version = MEASURE_VERSION;
-    measure.counter = measure_counter++; // Increment the counter for each measurement
-
-    // Fill the Measure struct with the sensor data
-    measure.temperature = temperature;
-    measure.humidity = humidity;
-    measure.pressure = pressure;
-
-    // Print the readings to the Serial Monitor
-    Serial.print("Temperature: ");
-    Serial.print(temperature);
-    Serial.print(" °C, Humidity: ");
-    Serial.print(humidity);
-    Serial.print(" %, Pressure: ");
-    Serial.print(pressure);
-    Serial.println(" hPa");
-
-    if(current_channel != 0){
-        esp_err_t err = esp_wifi_set_channel(current_channel, WIFI_SECOND_CHAN_NONE);
-        if (err != ESP_OK) {
-            Serial.printf("Failed to set channel %d\n", current_channel);
-            findChannel(measure); // Try to find the correct channel again
-        } else {
-            if (sendMeasure(measure)) {
-                Serial.printf("Success on channel %d\n", current_channel);
-            } else {
-                Serial.printf("Failed to send measure on channel %d\n", current_channel);
-                findChannel(measure); // Try to find the correct channel again
-            }
-        }
-    } else {
-        findChannel(measure); // Try to find the correct channel if not set
-    }
-
-    delay(5000); // Wait for 5 seconds before the next reading
+    // Never reached: setup() always ends in deep sleep
 }
