@@ -14,6 +14,10 @@
 // PIN
 constexpr int PIN_SDA = 19;
 constexpr int PIN_SCL = 20;
+constexpr int PIN_BATTERY = 0; // IO0: battery through a 1:2 divider on the FireBeetle 2 C6
+
+// Battery
+constexpr int BATTERY_SAMPLES = 16; // the ESP32 ADC is noisy: average several readings
 
 // Deep sleep
 constexpr uint32_t SLEEP_INTERVAL_S = 60;      // 60 s for the tests, then 600 (10 min)
@@ -44,6 +48,15 @@ void checkOrSleep(esp_err_t err, const char *what) {
         Serial.printf("%s failed: %s\n", what, esp_err_to_name(err));
         goToSleep();
     }
+}
+
+// Battery voltage in mV. Call it BEFORE the radio is on: while transmitting the current draw lowers the voltage
+uint16_t readBatteryMv() {
+    uint32_t sum = 0;
+    for (int i = 0; i < BATTERY_SAMPLES; i++) {
+        sum += analogReadMilliVolts(PIN_BATTERY); // already calibrated (eFuse), better than analogRead() + maths
+    }
+    return (uint16_t)(sum / BATTERY_SAMPLES * 2); // x2: the divider halves the voltage seen by the ADC
 }
 
 void onSent(const esp_now_send_info_t *info, esp_now_send_status_t status) {
@@ -150,9 +163,10 @@ void setup() {
     measure.temperature = bme.readTemperature();
     measure.humidity = bme.readHumidity();
     measure.pressure = bme.readPressure() / 100.0F; // Pa -> hPa
+    measure.battery_mv = readBatteryMv(); // here, while the radio is still off
 
-    Serial.printf("#%lu T=%.2f C, H=%.2f %%, P=%.2f hPa\n", (unsigned long)measure.counter,
-                  measure.temperature, measure.humidity, measure.pressure);
+    Serial.printf("#%lu T=%.2f C, H=%.2f %%, P=%.2f hPa, B=%u mV\n", (unsigned long)measure.counter,
+                  measure.temperature, measure.humidity, measure.pressure, (unsigned)measure.battery_mv);
 
     // 3. Radio: Wi-Fi in STA mode (needed by ESP-NOW), peer on the current channel
     WiFi.mode(WIFI_STA);

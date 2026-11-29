@@ -62,6 +62,16 @@ void formatInt(float v, const char *suffix, char *buf, size_t len) {
   else snprintf(buf, len, "%ld%s", lroundf(v), suffix);
 }
 
+// mV -> "3,92 V" (two decimals: the ADC is good to a few tens of mV); "-- V" for 0 (not measured)
+void formatVolts(uint16_t mv, char *buf, size_t len) {
+  if (mv == 0) {
+    snprintf(buf, len, "-- V");
+    return;
+  }
+  const unsigned centivolts = (mv + 5) / 10;  // rounded, integer maths: no float, no "4,20" vs "4,2" surprises
+  snprintf(buf, len, "%u,%02u V", centivolts / 100, centivolts % 100);
+}
+
 // WMO weather code (Open-Meteo) -> icon. Same groups as weatherText() in weather.h
 const uint8_t *weatherIcon(uint8_t code) {
   switch (code) {
@@ -156,7 +166,10 @@ void drawOutside(const DashboardState &s) {
   formatHM(s.measure_time, hm, sizeof(hm));
   snprintf(buf, sizeof(buf), "ultimo dato %s", hm);
   text(buf, FONT_SMALL, z.x + MARGIN, 412);
-  text("batteria --", FONT_SMALL, right, 412, Align::Right);  // milestone 5
+  char volts[12];
+  formatVolts(s.measure.battery_mv, volts, sizeof(volts));
+  snprintf(buf, sizeof(buf), "batteria %s", volts);
+  text(buf, FONT_SMALL, right, 412, Align::Right);
 }
 
 void drawWeather(const DashboardState &s) {
